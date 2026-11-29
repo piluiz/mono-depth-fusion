@@ -9,12 +9,14 @@ import argparse
 import csv
 import json
 from pathlib import Path
+import sys
 
 import cv2
 import numpy as np
 from tqdm import tqdm
 
-DATA = Path(__file__).resolve().parents[1] / "data" / "processed_data"
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "data" / "processed_data"
 INPUTS = ("lidar.png", "stereo_depth.png", "depthanything_depth.png")
 METHODS = ("lidar", "stereo", "depth_anything", "da_scale", "da_scale_shift")
 
@@ -64,7 +66,42 @@ def metrics(pred, truth):
                 coverage=float(use.sum() / gt_valid.sum()))
 
 
-def evaluate_sample(images, annotations):
+def load_fusion(checkpoint, split):
+    """Return predict(name, shape): the trained network's depth, enlarged to `shape`.
+
+    Inputs come from DepthFusionDataset exactly as in training (no augmentation),
+    at the image size recorded in the run's params.yaml.
+    """
+    import torch
+    import yaml
+    sys.path.insert(0, str(ROOT))
+    from scripts.dataset import DepthFusionDataset
+    from training_code.Unet import FusionUNet
+
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if state["model"] != "FusionUNet":
+        raise ValueError(f"Unsupported model {state['model']} in {checkpoint}")
+    params = checkpoint.parent / "params.yaml"
+    size = (320, 240)
+    if params.is_file():
+        size = tuple(yaml.safe_load(params.read_text())["image_size_wh"])
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    model = FusionUNet(**state["model_kwargs"])
+    model.load_state_dict(state["model_state_dict"])
+    model.to(device).eval()
+    data = DepthFusionDataset(split, size=size, cache=False)
+    index = {name: i for i, name in enumerate(data.names)}
+
+    def predict(name, shape):
+        item = data[index[name]]
+        inputs = torch.cat([item[key] for key in state["input_keys"]])[None].to(device)
+        with torch.inference_mode():
+            depth = model(inputs)[0, 0].cpu().numpy()
+        return cv2.resize(depth, (shape[1], shape[0]), interpolation=cv2.INTER_LINEAR)
+    return predict
+
+
+def evaluate_sample(images, annotations, models=None):
     truth = load_meters(annotations / "ground_truth.png")
     lidar, stereo, mono = (load_meters(images / name) for name in INPUTS)
     if stereo.shape != truth.shape or mono.shape != truth.shape:
@@ -72,7 +109,9 @@ def evaluate_sample(images, annotations):
     predictions = dict(lidar=upsample(lidar, truth.shape), stereo=stereo, depth_anything=mono,
                        da_scale=align_to_lidar(mono, lidar, shift=False),
                        da_scale_shift=align_to_lidar(mono, lidar, shift=True))
-    return {method: metrics(predictions[method], truth) for method in METHODS}
+    for method, predict in (models or {}).items():
+        predictions[method] = predict(images.name, truth.shape)
+    return {method: metrics(pred, truth) for method, pred in predictions.items()}
 
 
 def main():
@@ -82,15 +121,19 @@ def main():
     parser.add_argument("--split", help="Only score videos listed in splits/<split>.txt (e.g. test)")
     parser.add_argument("--limit", type=int, help="Evaluate at most this many samples")
     parser.add_argument("--csv", type=Path, help="Also write per-sample metrics to this CSV")
+    parser.add_argument("--checkpoint", type=Path,
+                        help="Also score a trained FusionUNet checkpoint (requires --split)")
     args = parser.parse_args()
+    if args.checkpoint and not args.split:
+        parser.error("--checkpoint requires --split (e.g. --split test)")
+    models = {"fusion": load_fusion(args.checkpoint, args.split)} if args.checkpoint else {}
 
     # Only score samples that processing has fully finished.
     names = sorted(p.name for p in (args.data / "annotations").glob("*")
                    if (p / "ground_truth.png").is_file()
                    and all((args.data / "images" / p.name / n).is_file() for n in INPUTS))
     if args.split:
-        root = Path(__file__).resolve().parents[1]
-        videos = set((root / "splits" / f"{args.split}.txt").read_text().split())
+        videos = set((ROOT / "splits" / f"{args.split}.txt").read_text().split())
         raw = args.data.parent / "raw"
         names = [n for n in names
                  if json.loads((raw / n / "sample.json").read_text())["video_id"] in videos]
@@ -101,7 +144,7 @@ def main():
 
     rows = []
     for name in tqdm(names, desc="Evaluating", unit="sample"):
-        result = evaluate_sample(args.data / "images" / name, args.data / "annotations" / name)
+        result = evaluate_sample(args.data / "images" / name, args.data / "annotations" / name, models)
         rows += [dict(sample=name, method=method, **values) for method, values in result.items()]
 
     if args.csv:
@@ -113,7 +156,7 @@ def main():
     # Average each metric over samples (each image counts equally).
     print(f"\n{len(names)} samples\n")
     print(f"{'method':<18}{'AbsRel':>9}{'RMSE(m)':>10}{'δ<1.25':>9}{'coverage':>10}")
-    for method in METHODS:
+    for method in (*METHODS, *models):
         values = [r for r in rows if r["method"] == method]
         mean = {k: np.nanmean([r[k] for r in values]) for k in ("abs_rel", "rmse", "delta1", "coverage")}
         print(f"{method:<18}{mean['abs_rel']:>9.3f}{mean['rmse']:>10.3f}"

@@ -27,6 +27,7 @@ python3 scripts/make_split.py
 ```bash
 python3 scripts/evaluate_baselines.py --split test            # test videos only
 python3 scripts/evaluate_baselines.py --csv results.csv       # also save per-sample metrics
+python3 scripts/evaluate_baselines.py --split test --checkpoint training_code/checkpoints/<run>/best_unet.pt  # add the trained network as a "fusion" row
 ```
 
 ## Loading data for training
