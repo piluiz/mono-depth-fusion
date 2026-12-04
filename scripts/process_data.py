@@ -16,7 +16,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation, Slerp
 from tqdm import tqdm
 
-from download_data import calibration_files
+from download_data import calibration_files, writer_lock
 
 DATA = Path(__file__).resolve().parents[1] / "data"
 MODEL_DIR = DATA.parent / "data_processing_models"
@@ -533,6 +533,22 @@ def estimate_sample(source, matcher):
     return depth, main, lidar, cams[0]["upright_turns"], quality
 
 
+def sample_complete(source, output, matcher, stereo_only):
+    images = output / "images" / source.name
+    marker = images / ".stereo-matcher"
+    # Legacy samples did not record the matcher. Use the historical default.
+    recorded = marker.read_text().strip() if marker.is_file() else "raft"
+    if recorded != matcher:
+        return False
+    files = [images / "stereo_depth.png", images / "stereo_depth_preview.jpeg"]
+    if not stereo_only:
+        annotations = output / "annotations" / source.name
+        files.extend(images / name for name in ("lidar.png", "lidar_preview.jpeg",
+                                                "depthanything_depth.png", "depthanything_depth_preview.jpeg"))
+        files.extend(annotations / name for name in ("main.png", "ground_truth.png", "ground_truth_preview.jpeg"))
+    return all(path.is_file() and path.stat().st_size > 0 for path in files)
+
+
 def process_sample(source, output, matcher="raft", stereo_only=False):
     depth, main, lidar, turns, _ = estimate_sample(source, matcher)
     images = output / "images" / source.name
@@ -543,11 +559,14 @@ def process_sample(source, output, matcher="raft", stereo_only=False):
         low, high = np.percentile(valid, [2, 98]) if valid.size else (0, 10000)
         high = max(high, low + 1)
         images.mkdir(parents=True, exist_ok=True)
+        marker = images / ".stereo-matcher"
+        marker.write_text("in-progress")
         save(stage / "stereo_depth.png", depth)
         save_depth_preview(stage / "stereo_depth_preview.jpeg", depth, low, high)
         if stereo_only:
             for file in stage.iterdir():
                 file.replace(images / file.name)
+            marker.write_text(matcher)
             return
         shutil.copyfile(source / "lidar.png", stage / "lidar.png")
         shutil.copyfile(source / "ground_truth.png", stage / "ground_truth.png")
@@ -564,6 +583,7 @@ def process_sample(source, output, matcher="raft", stereo_only=False):
             png = stage / f"{stem}.png"
             png.replace(dest / png.name)
             preview.replace(dest / preview.name)
+        marker.write_text(matcher)
 
 
 def main():
@@ -571,8 +591,9 @@ def main():
     parser.add_argument("--input", type=Path, default=DATA / "raw")
     parser.add_argument("--output", type=Path, default=DATA / "processed_data")
     parser.add_argument("--matcher", choices=STEREO_MATCHERS, default="raft")
+    parser.add_argument("--force", action="store_true", help="Reprocess samples with complete outputs")
     parser.add_argument("--stereo-only", action="store_true",
-                        help="Regenerate just stereo_depth.png and its preview for every pair")
+                        help="Process only stereo depth and its preview")
     args = parser.parse_args()
     samples = sorted(p.parent for p in args.input.glob("*/sample.json"))
     if not samples:
@@ -585,8 +606,14 @@ def main():
         description = f"Stereo only ({stereo})"
     else:
         description = f"Full samples ({stereo}, Depth Anything V2, LiDAR, annotations)"
-    for source in tqdm(samples, desc=description, unit="sample", dynamic_ncols=True):
-        process_sample(source, args.output, args.matcher, args.stereo_only)
+    with writer_lock(args.output / ".process.lock"):
+        pending = samples if args.force else [
+            source for source in samples
+            if not sample_complete(source, args.output, args.matcher, args.stereo_only)
+        ]
+        print(f"{len(pending)} samples to process, {len(samples) - len(pending)} skipped")
+        for source in tqdm(pending, desc=description, unit="sample", dynamic_ncols=True):
+            process_sample(source, args.output, args.matcher, args.stereo_only)
 
 
 if __name__ == "__main__":

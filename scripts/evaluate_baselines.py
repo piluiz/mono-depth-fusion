@@ -66,38 +66,23 @@ def metrics(pred, truth):
                 coverage=float(use.sum() / gt_valid.sum()))
 
 
-def load_fusion(checkpoint, split):
-    """Return predict(name, shape): the trained network's depth, enlarged to `shape`.
-
-    Inputs come from DepthFusionDataset exactly as in training (no augmentation),
-    at the image size recorded in the run's params.yaml.
-    """
+def load_fusion(checkpoint):
+    """Predict at full resolution with the same input preparation used in training."""
     import torch
-    import yaml
+    from torch.utils.data import default_collate
+
     sys.path.insert(0, str(ROOT))
-    from scripts.dataset import DepthFusionDataset
-    from training_code.Unet import FusionUNet
+    from training_code.neuralnetwork import load_checkpoint, model_inputs
+    from training_code.train import DepthFusionDataset, select_device
 
-    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    if state["model"] != "FusionUNet":
-        raise ValueError(f"Unsupported model {state['model']} in {checkpoint}")
-    params = checkpoint.parent / "params.yaml"
-    size = (320, 240)
-    if params.is_file():
-        size = tuple(yaml.safe_load(params.read_text())["image_size_wh"])
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    model = FusionUNet(**state["model_kwargs"])
-    model.load_state_dict(state["model_state_dict"])
-    model.to(device).eval()
-    data = DepthFusionDataset(split, size=size, cache=False)
-    index = {name: i for i, name in enumerate(data.names)}
+    device = select_device("auto")
+    model, _ = load_checkpoint(checkpoint, device)
 
-    def predict(name, shape):
-        item = data[index[name]]
-        inputs = torch.cat([item[key] for key in state["input_keys"]])[None].to(device)
-        with torch.inference_mode():
-            depth = model(inputs)[0, 0].cpu().numpy()
-        return cv2.resize(depth, (shape[1], shape[0]), interpolation=cv2.INTER_LINEAR)
+    @torch.inference_mode()
+    def predict(images, annotations):
+        batch = default_collate([DepthFusionDataset.load_frame(images, annotations)])
+        inputs, reference = model_inputs(batch, device)
+        return model(inputs, reference)[0, 0].cpu().numpy()
     return predict
 
 
@@ -110,7 +95,7 @@ def evaluate_sample(images, annotations, models=None):
                        da_scale=align_to_lidar(mono, lidar, shift=False),
                        da_scale_shift=align_to_lidar(mono, lidar, shift=True))
     for method, predict in (models or {}).items():
-        predictions[method] = predict(images.name, truth.shape)
+        predictions[method] = predict(images, annotations)
     return {method: metrics(pred, truth) for method, pred in predictions.items()}
 
 
@@ -122,11 +107,11 @@ def main():
     parser.add_argument("--limit", type=int, help="Evaluate at most this many samples")
     parser.add_argument("--csv", type=Path, help="Also write per-sample metrics to this CSV")
     parser.add_argument("--checkpoint", type=Path,
-                        help="Also score a trained FusionUNet checkpoint (requires --split)")
+                        help="Also score a full-frame, aligned DetailFusionNet checkpoint (requires --split)")
     args = parser.parse_args()
     if args.checkpoint and not args.split:
         parser.error("--checkpoint requires --split (e.g. --split test)")
-    models = {"fusion": load_fusion(args.checkpoint, args.split)} if args.checkpoint else {}
+    models = {"fusion": load_fusion(args.checkpoint)} if args.checkpoint else {}
 
     # Only score samples that processing has fully finished.
     names = sorted(p.name for p in (args.data / "annotations").glob("*")

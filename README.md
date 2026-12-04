@@ -1,6 +1,6 @@
 # Multi-Sensor and Monocular Depth Fusion for Accurate Depth Estimation
 
-Each depth source has its own weak spot. Low-cost LiDAR is low-resolution, stereo depth has holes and noise, and monocular models like Depth Anything give dense, detailed depth that is only relative, not true metric distance. This project trains a lightweight U-Net that fuses a frozen Depth Anything V2 prediction with LiDAR and stereo depth, plus a confidence map for each, to produce dense metric depth. Training and evaluation use [ARKitScenes](https://rerun.io/examples/spatial-computing/arkit_scenes), with high-resolution FARO laser-scan depth as ground truth. We compare against the raw sensor depth, a scale-aligned Depth Anything baseline, and Prior Depth Anything. Our goal is a model that is more accurate than both the raw sensor depth and the scale-aligned baseline, and ideally one that matches Prior Depth Anything on standard benchmarks while being more robust to realistic sensor errors like misalignment and edge noise.
+Each depth source has its own weak spot. Low-cost LiDAR is low-resolution, stereo depth has holes and noise, and monocular depth can have a distance bias even when it captures a sharp edge. This project fuses a frozen metric Depth Anything V2 prediction with LiDAR, stereo depth and RGB guidance. The network learns how much to trust each depth source at coarse and fine scales. Training and evaluation use [ARKitScenes](https://rerun.io/examples/spatial-computing/arkit_scenes), with high-resolution FARO laser-scan depth as ground truth. We compare against the raw sensor depth, a scale-aligned Depth Anything baseline, and Prior Depth Anything. Our goal is a model that is more accurate than both the raw sensor depth and the scale-aligned baseline, and ideally one that matches Prior Depth Anything on standard benchmarks while being more robust to realistic sensor errors like misalignment and edge noise.
 
 ## ARKitScenes data preparation
 
@@ -14,7 +14,7 @@ python3 scripts/process_data.py
 
 ## Train/val/test split
 
-`scripts/make_split.py` assigns whole videos to train, val, or test (about 70/15/15 by sample count), so frames of the same room never appear in more than one split. It writes one video ID per line to `splits/train.txt`, `splits/val.txt`, and `splits/test.txt`. Run the command below after downloading the data to generate the split files locally. The same data and seed reproduce the same split.
+`scripts/make_split.py` assigns whole visits to train, val, or test (about 70/15/15 by sample count). All videos and frames from a given visit stay together. It writes one video ID per line to `splits/train.txt`, `splits/val.txt`, and `splits/test.txt`. Run the command below after downloading the data to generate the split files locally. The same data and seed reproduce the same split.
 
 ```bash
 python3 scripts/make_split.py
@@ -27,16 +27,25 @@ python3 scripts/make_split.py
 ```bash
 python3 scripts/evaluate_baselines.py --split test            # test videos only
 python3 scripts/evaluate_baselines.py --csv results.csv       # also save per-sample metrics
-python3 scripts/evaluate_baselines.py --split test --checkpoint training_code/checkpoints/<run>/best_unet.pt  # add the trained network as a "fusion" row
+python3 scripts/evaluate_baselines.py --split test --checkpoint "result/<run>/best_unet.pt"  # add DetailFusionNet as the "fusion" row
 ```
 
-## Loading data for training
+## Full-resolution fusion training
 
-`scripts/dataset.py` is imported by training code, not run directly. It returns each processed sample in a split as tensors at 320×240: RGB, Depth Anything, LiDAR, stereo, and ground truth (depths in meters, 0 where missing), plus a validity mask for LiDAR, stereo, and ground truth.
+```bash
+python3 training_code/train.py
+```
 
-```python
-from dataset import DepthFusionDataset
-train = DepthFusionDataset("train", augment=True)        # random flips
-test = DepthFusionDataset("test", lidar_points=500)      # simulate a sparse LiDAR
-loader = torch.utils.data.DataLoader(train, batch_size=8, shuffle=True)
+Each run saves its checkpoint, training history, and test results in `result/<run>/` at the repository root. Replace `<run>` in the evaluation commands with the timestamped folder printed by training.
+
+Training uses full camera frames, two at a time. The dataset in `training_code/train.py` loads RGB, Depth Anything, stereo and FARO on the camera grid and bilinearly upsamples the low-resolution LiDAR. Training applies random horizontal flips. Validation scores one full frame at a time with up to four loader workers. Use `--batch-size`, `--num-workers` and `--val-workers` to adjust these settings.
+
+- `training_code/neuralnetwork.py` defines DetailFusionNet. It aligns monocular depth to native LiDAR measurements, estimates metric depth at 1/16 scale, and adds detail at 1/4 and full resolution. Each stage learns how much to trust each depth source.
+- `training_code/train.py` trains with masked MAE, gradient MAE, boundary MAE, local-detail MAE and source uncertainty. The local-detail term compares predicted and FARO depth variations within a 9×9 window. Its default weight is 10.0 and can be set with `--detail-weight`. It records overall, boundary and local-detail validation MAE in meters in `validation.csv`. The lowest overall validation MAE selects `best_unet.pt`.
+- `training_code/evaluate_on_test.py` evaluates that checkpoint after training or after Ctrl+C once a checkpoint exists. It writes test metrics, the comparison chart, ten example visualizations and full-resolution prediction PNGs under the run's `test_result/` folder.
+
+To evaluate an existing full-frame, aligned DetailFusionNet checkpoint directly:
+
+```bash
+python3 training_code/evaluate_on_test.py "result/<run>/best_unet.pt"
 ```

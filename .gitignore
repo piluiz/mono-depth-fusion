@@ -1,4 +1,5 @@
 # Python
+/.venv/
 __pycache__/
 
 # OS and editor files
@@ -12,4 +13,4 @@ Thumbs.db
 # split
 /splits/
 
-/training_code/checkpoints/
+/result/
