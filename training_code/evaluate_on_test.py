@@ -15,9 +15,33 @@ from torch.utils.data import DataLoader
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from training_code.train import DepthFusionDataset, boundary_mask, local_detail_error
-from training_code.neuralnetwork import load_checkpoint, model_inputs
+from training_code.neuralnetwork import (SCALE_FIELD_KEYS, fit_metric_alignment, load_checkpoint,
+                                         local_aligned_depth, model_inputs)
 
-METHODS = ("Fusion network", "Bilinear LiDAR", "Stereo", "Depth Anything V2")
+# Baselines, none of them learned beyond a two-number fit:
+#   LiDAR + global correction: one scale and offset fit to FARO on the training split, which
+#     removes the ARKit LiDAR's systematic bias.
+#   Aligned Depth Anything: one per-frame scale and shift fit to the LiDAR (DetailFusionNet's step 1).
+#   Locally aligned Depth Anything: a per-pixel scale and shift fit between equally blurred
+#     Depth Anything and LiDAR (ScaleFieldNet's starting point).
+METHODS = ("Fusion network", "LiDAR", "LiDAR + global correction", "Stereo", "Depth Anything V2",
+           "Aligned Depth Anything", "Locally aligned Depth Anything")
+
+
+def fit_global_correction(lidar_points, lidar_size, frames=100, pixels=20000):
+    """Least-squares FARO ~= a * LiDAR + b on a subsample of training frames and pixels."""
+    train = DepthFusionDataset("train", lidar_points=lidar_points, lidar_size=lidar_size)
+    xs, ys = [], []
+    for i in range(0, len(train), max(1, len(train) // frames)):
+        sample = train[i]
+        lidar, truth = sample["lidar"][0].numpy(), sample["ground_truth"][0].numpy()
+        use = np.flatnonzero((lidar > 0) & (truth > 0))
+        pick = np.random.default_rng(i).choice(use, min(pixels, use.size), replace=False)
+        xs.append(lidar.ravel()[pick])
+        ys.append(truth.ravel()[pick])
+    x, y = np.concatenate(xs), np.concatenate(ys)
+    a, b = np.linalg.lstsq(np.column_stack((x, np.ones_like(x))), y, rcond=None)[0]
+    return float(a), float(b)
 
 
 def example_names(names):
@@ -33,15 +57,17 @@ def example_names(names):
     return {name: i for i, name in enumerate(chosen, 1)}
 
 
-def comparison(path, name, rgb, truth, depths, native_lidar):
+def comparison(path, name, rgb, truth, depths, native_lidar, names=METHODS):
     import matplotlib as mpl
 
     valid_lidar = native_lidar[native_lidar > 0]
     low, high = np.percentile(valid_lidar, [2, 98]) if valid_lidar.size else (0, 10)
     depth_map = mpl.colormaps["viridis"].with_extremes(bad="black")
     error_map = mpl.colormaps["magma"].with_extremes(bad="#aaaaaa")
-    fig = Figure(figsize=(16, 12), layout="constrained")
-    grid = fig.add_gridspec(4, 12, height_ratios=[1.55, 1, 1, .055])
+    fig = Figure(figsize=(4 * len(depths), 12), layout="constrained")
+    columns = 60
+    half, width = columns // 2, columns // len(depths)
+    grid = fig.add_gridspec(4, columns, height_ratios=[1.55, 1, 1, .055])
 
     def panel(row, col, width, title):
         ax = fig.add_subplot(grid[row, col:col + width])
@@ -53,14 +79,14 @@ def comparison(path, name, rgb, truth, depths, native_lidar):
         return ax.imshow(np.ma.masked_less_equal(values, 0), vmin=low, vmax=max(low + .001, high),
                          cmap=depth_map, interpolation="nearest")
 
-    panel(0, 0, 6, "Main camera").imshow(rgb)
-    depth_image = show_depth(panel(0, 6, 6, "FARO ground truth"), truth)
+    panel(0, 0, half, "Main camera").imshow(rgb)
+    depth_image = show_depth(panel(0, half, half, "FARO ground truth"), truth)
     means = [values.mean() if values.count() else np.inf for _, values in depths]
     supported = np.count_nonzero(truth)
     for j, (depth, errors) in enumerate(depths):
-        title = METHODS[j]
-        show_depth(panel(1, j * 3, 3, title), depth)
-        ax = panel(2, j * 3, 3, title + " vs. FARO")
+        title = names[j]
+        show_depth(panel(1, j * width, width, title), depth)
+        ax = panel(2, j * width, width, title + " vs. FARO")
         error_image = ax.imshow(errors, cmap=error_map, vmin=0, vmax=10, interpolation="nearest")
         mae = means[j]
         winner = np.isfinite(mae) and mae == min(means)
@@ -69,40 +95,57 @@ def comparison(path, name, rgb, truth, depths, native_lidar):
         ax.text(.02, .03, ("Lowest " if winner else "") + label, transform=ax.transAxes,
                 color="black" if winner else "white", fontsize=9, weight="bold" if winner else "normal",
                 bbox=dict(facecolor="#ffda56" if winner else "#111111", edgecolor="none", pad=3))
-    fig.colorbar(depth_image, cax=fig.add_subplot(grid[3, :6]), orientation="horizontal",
+    fig.colorbar(depth_image, cax=fig.add_subplot(grid[3, :half]), orientation="horizontal",
                  extend="both", label="Depth (m)  ·  black = missing depth")
-    fig.colorbar(error_image, cax=fig.add_subplot(grid[3, 6:]), orientation="horizontal",
+    fig.colorbar(error_image, cax=fig.add_subplot(grid[3, half:]), orientation="horizontal",
                  extend="max", label="Absolute error (cm)  ·  gray = no comparison")
     fig.suptitle(f"Test frame {name}", fontsize=16)
     fig.savefig(path, dpi=130)
 
 
-def error_chart(path, means, deviations, coverage, frames):
-    fig = Figure(figsize=(8, 5.3))
-    ax = fig.subplots()
-    fig.subplots_adjust(bottom=.23, top=.89, left=.11, right=.98)
+# The baselines that are hardest to beat, shown next to ours in the right-hand panel.
+CLOSE_COMPARISON = ("LiDAR", "LiDAR + global correction", "Locally aligned Depth Anything")
 
-    def bars(axis, labels, values, spread):
-        x = np.arange(len(labels))
-        axis.bar(x, values, width=.58)
-        axis.errorbar(x, values, yerr=[np.zeros_like(spread), spread], fmt="none", ecolor="black", capsize=4)
-        axis.set_xticks(x, labels)
-        axis.set_ylim(bottom=0)
 
-    bars(ax, METHODS, means, deviations)
-    ax.set_ylabel("Mean absolute error (cm)")
-    ax.set_title(f"Depth error on {frames} test frames")
-    zoom = ax.inset_axes([.09, .46, .38, .45])
-    bars(zoom, METHODS[:2], means[:2], deviations[:2])
-    zoom.tick_params(labelsize=9)
-    zoom.set_title("Closer view (cm)", fontsize=10)
-    for i, mean in enumerate(means):
-        target = zoom if i < 2 else ax
-        if np.isfinite(mean):
-            target.text(i, mean * .5, f"{mean:.2f}", color="white", ha="center", va="center", fontsize=9)
-    fig.text(.11, .09, "Bars show mean error. Upper whiskers add one standard deviation.", fontsize=9)
-    fig.text(.11, .05, "Coverage: " + ", ".join(f"{m} {c:.1%}" for m, c in zip(METHODS, coverage)),
-             fontsize=9)
+def error_chart(path, names, frame_means, coverage, frames, win_rates):
+    """Left: every method. Right: ours against the strongest baselines, with win rates."""
+    fig = Figure(figsize=(13, 5.6), layout="constrained")
+    full, close = fig.subplots(1, 2, width_ratios=(1.35, 1))
+    wrap = {"LiDAR + global correction": "LiDAR +\nglobal\ncorrection",
+            "Depth Anything V2": "Depth\nAnything V2",
+            "Aligned Depth Anything": "Aligned\nDepth\nAnything",
+            "Locally aligned Depth Anything": "Locally\naligned\nDepth Anything"}
+    label = lambda n: n.replace(" (", "\n(") if n == names[0] else wrap.get(n, n)
+
+    def bars(axis, picks, title, wins=False):
+        values = [np.mean(frame_means[i]) if frame_means[i] else np.nan for i in picks]
+        spread = [np.std(frame_means[i]) if frame_means[i] else np.nan for i in picks]
+        colors = ["#d95f02" if i == 0 else "#7f9fbf" for i in picks]
+        x = np.arange(len(picks))
+        axis.bar(x, values, width=.62, color=colors)
+        axis.errorbar(x, values, yerr=spread, fmt="none", ecolor="black", capsize=4, lw=1)
+        top = np.nanmax(np.add(values, spread))
+        for xi, v, s in zip(x, values, spread):
+            if np.isfinite(v):  # label above the whisker so small bars stay readable
+                axis.text(xi, v + s + .02 * top, f"{v:.2f}", ha="center", va="bottom",
+                          fontsize=10, weight="bold")
+        ticks = [label(names[i]) for i in picks]
+        if wins:
+            ticks = [t if i == 0 or not np.isfinite(win_rates[i])
+                     else f"{t}\n\nours better on\n{win_rates[i]:.0%} of frames" for t, i in zip(ticks, picks)]
+        axis.set_xticks(x, ticks, fontsize=9)
+        axis.set_ylim(0, top * 1.12)
+        axis.set_ylabel("Mean absolute error per frame (cm)")
+        axis.set_title(title, fontsize=12)
+        axis.grid(axis="y", alpha=.25)
+        axis.set_axisbelow(True)
+
+    bars(full, range(len(names)), f"All methods, {frames} test frames")
+    close_picks = [0] + [names.index(m) for m in CLOSE_COMPARISON]
+    bars(close, close_picks, "Ours vs. the strongest baselines", wins=True)
+    fig.supxlabel("Bars: mean of per-frame MAE. Whiskers: ±1 standard deviation across frames. "
+                  f"Stereo covers {coverage[names.index('Stereo')]:.0%} of pixels; all others 100%.",
+                  fontsize=8.5)
     fig.savefig(path, dpi=150)
 
 
@@ -118,23 +161,36 @@ def evaluate_on_test(checkpoint, device="cpu"):
     checkpoint = Path(checkpoint)
     run = checkpoint.parent
     model, saved = load_checkpoint(checkpoint, device)
-    dataset = DepthFusionDataset("test")
+    lidar_points, lidar_size = saved.get("lidar_points"), saved.get("lidar_size")
+    dataset = DepthFusionDataset("test", lidar_points=lidar_points, lidar_size=lidar_size)
     selected = example_names(dataset.names)
-    counts = np.zeros(4, dtype=np.int64)
-    totals = np.zeros(4)
-    squares = np.zeros(4)
+    names = (f"Ours ({saved['model']})", *METHODS[1:])
+    paired = []  # per frame: each method's MAE, NaN where it has no valid pixels
+    n = len(METHODS)
+    counts = np.zeros(n, dtype=np.int64)
+    totals = np.zeros(n)
+    squares = np.zeros(n)
     frame_means = [[] for _ in METHODS]
-    edge_error = np.zeros(4)
-    edge_count = np.zeros(4, dtype=np.int64)
-    detail_error = np.zeros(4)
+    edge_error = np.zeros(n)
+    edge_count = np.zeros(n, dtype=np.int64)
+    detail_error = np.zeros(n)
     gt_count = 0
     output = run / "test_result"
     output.mkdir(exist_ok=True)
-    print(f"Evaluating {checkpoint.name} on {len(dataset)} test frames", flush=True)
+    if lidar_size is not None:
+        lidar_mode = f"{lidar_size[0]}x{lidar_size[1]} low-resolution LiDAR"
+    elif lidar_points is not None:
+        lidar_mode = f"{lidar_points} sparse LiDAR points"
+    else:
+        lidar_mode = "full LiDAR"
+    print(f"Evaluating {checkpoint.name} on {len(dataset)} test frames ({lidar_mode})", flush=True)
+    correction = fit_global_correction(lidar_points, lidar_size)
+    print(f"Global LiDAR correction from training frames: FARO = {correction[0]:.4f} * LiDAR "
+          f"{100 * correction[1]:+.2f} cm", flush=True)
     with TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp)
         for batch in DataLoader(dataset, batch_size=1):
-            inputs, reference = model_inputs(batch, device)
+            inputs, reference = model_inputs(batch, device, model.input_keys)
             prediction = model(inputs, reference)[0, 0].cpu().numpy()
             edges = boundary_mask(batch["ground_truth"], batch["gt_valid"])
             name = batch["name"][0]
@@ -142,9 +198,16 @@ def evaluate_on_test(checkpoint, device="cpu"):
             edge = edges[0, 0].numpy()
             valid_gt = truth > 0
             gt_count += valid_gt.sum()
-            depths = (prediction, batch["lidar"][0, 0].numpy(),
-                      batch["stereo"][0, 0].numpy(), batch["depth_anything"][0, 0].numpy())
+            mono = batch["depth_anything"]
+            lidar = batch["lidar"][0, 0].numpy()
+            scale, shift = fit_metric_alignment(batch["alignment_reference"])
+            aligned = torch.where(mono > 0, (scale * mono + shift).clamp_min(0), 0.)
+            local = local_aligned_depth(torch.cat([batch[k] for k in SCALE_FIELD_KEYS], 1))
+            corrected = np.where(lidar > 0, correction[0] * lidar + correction[1], 0)
+            depths = (prediction, lidar, corrected, batch["stereo"][0, 0].numpy(), mono[0, 0].numpy(),
+                      aligned[0, 0].numpy(), local[0, 0].numpy())
             panels = []
+            frame_row = np.full(n, np.nan)
             for j, depth in enumerate(depths):
                 if not np.isfinite(depth).all():
                     raise ValueError(f"Nonfinite {METHODS[j]} depth in {name}")
@@ -160,8 +223,10 @@ def evaluate_on_test(checkpoint, device="cpu"):
                     totals[j] += values.sum()
                     squares[j] += np.square(values).sum()
                     frame_means[j].append(values.mean())
+                    frame_row[j] = values.mean()
                 if name in selected:
                     panels.append((depth, np.ma.array(delta, mask=~valid)))
+            paired.append(frame_row)
             if name in selected:
                 rgb = batch["rgb"][0].permute(1, 2, 0).numpy()
                 destination = stage / "predictions" / f"{name}.png"
@@ -170,7 +235,7 @@ def evaluate_on_test(checkpoint, device="cpu"):
                 if not cv2.imwrite(str(destination), mm):
                     raise OSError(f"Cannot save {destination}")
                 native = batch["alignment_reference"][0, 1].numpy()
-                comparison(stage / f"{selected[name]:02d}_{name}.png", name, rgb, truth, panels, native)
+                comparison(stage / f"{selected[name]:02d}_{name}.png", name, rgb, truth, panels, native, names)
 
         if not gt_count:
             raise ValueError("The test split has no valid ground-truth pixels")
@@ -178,29 +243,48 @@ def evaluate_on_test(checkpoint, device="cpu"):
         means = totals / denominator
         variance = np.maximum(squares / denominator - means**2, 0)
         coverage = counts / gt_count
-        lines = ["Full test-set depth benchmark", f"Run {run.name} | {checkpoint.name} | epoch {saved['epoch']}",
+        paired = np.array(paired)
+        win_rates = np.full(n, np.nan)
+        for j in range(1, n):
+            both = np.isfinite(paired[:, 0]) & np.isfinite(paired[:, j])
+            if both.any():
+                win_rates[j] = np.mean(paired[both, 0] < paired[both, j])
+        w = max(len(m) for m in names) + 2
+        lines = ["Full test-set depth benchmark",
+                 f"Run {run.name} | {checkpoint.name} | epoch {saved['epoch']} | {lidar_mode}",
                  f"{len(dataset)} frames | {gt_count:,} valid FARO pixels", "",
-                 f"{'Method':<19} {'Pixel MAE':>10} {'Pixel variance':>16} {'Mean frame MAE':>16} "
-                 f"{'Frame variance':>16} {'Coverage':>10} {'Frames':>8}"]
-        for j, method in enumerate(METHODS):
+                 f"{'Method':<{w}} {'Pixel MAE':>10} {'Pixel variance':>16} {'Mean frame MAE':>16} "
+                 f"{'Frame variance':>16} {'Coverage':>10} {'Frames':>8} {'Ours better on':>16}"]
+        for j, method in enumerate(names):
             samples = frame_means[j]
             mean, var = (np.mean(samples), np.var(samples)) if samples else (np.nan, np.nan)
-            lines.append(f"{method:<19} {means[j]:10.4f} {variance[j]:16.4f} {mean:16.4f} {var:16.4f} "
-                         f"{coverage[j]:10.2%} {len(samples):8}")
+            wins = "" if j == 0 or not np.isfinite(win_rates[j]) else f"{win_rates[j]:.0%} of frames"
+            lines.append(f"{method:<{w}} {means[j]:10.4f} {variance[j]:16.4f} {mean:16.4f} {var:16.4f} "
+                         f"{coverage[j]:10.2%} {len(samples):8} {wins:>16}")
         lines.extend(["", "Spatial detail on each method's valid FARO overlap (cm)",
-                      f"{'Method':<19} {'Boundary MAE':>14} {'Local detail MAE':>18} {'Boundary pixels':>17}"])
-        for j, method in enumerate(METHODS):
+                      f"{'Method':<{w}} {'Boundary MAE':>14} {'Local detail MAE':>18} {'Boundary pixels':>17}"])
+        for j, method in enumerate(names):
             boundary_cm = edge_error[j] / edge_count[j] if edge_count[j] else np.nan
             detail_cm = 100 * detail_error[j] / denominator[j]
-            lines.append(f"{method:<19} {boundary_cm:14.4f} {detail_cm:18.4f} {edge_count[j]:17,d}")
+            lines.append(f"{method:<{w}} {boundary_cm:14.4f} {detail_cm:18.4f} {edge_count[j]:17,d}")
         lines.append("Boundaries use a 3x3 FARO depth range > 10 cm. Local detail removes the valid "
                      "9x9 mean from the signed depth error before taking its absolute value.")
         lines.extend(["", "MAE is in cm. Variances are population variances in cm².",
                       "Pixel statistics pool absolute errors. Frame statistics weight each scored frame equally.",
                       "Coverage is the fraction of valid FARO pixels scored. Baselines require valid input depth.",
-                      "LiDAR uses bilinear interpolation. Depth Anything V2 uses raw metric depth."])
+                      (f"LiDAR keeps {lidar_points} random points per frame, each on its nearest pixel."
+                       if lidar_points is not None else
+                       f"LiDAR is averaged into a {lidar_size[0]}x{lidar_size[1]} grid, then bilinearly upsampled."
+                       if lidar_size is not None else "LiDAR uses bilinear interpolation."),
+                      "Depth Anything V2 uses raw metric depth. Aligned Depth Anything applies the "
+                      "model's per-frame scale and shift fit to the same LiDAR.",
+                      f"LiDAR + global correction: FARO = {correction[0]:.4f} * LiDAR "
+                      f"{100 * correction[1]:+.2f} cm, fit on training frames.",
+                      "Locally aligned Depth Anything: per-pixel scale and shift fit between Depth "
+                      "Anything and LiDAR, both blurred the same way, applied to sharp Depth Anything."])
         (stage / "test result.txt").write_text("\n".join(lines) + "\n")
-        error_chart(stage / "full_test_error_comparison.png", means, np.sqrt(variance), coverage, len(dataset))
+        error_chart(stage / "full_test_error_comparison.png", names, frame_means, coverage, len(dataset),
+                    win_rates)
         for file in stage.iterdir():
             if file.is_dir():
                 (output / file.name).mkdir(exist_ok=True)

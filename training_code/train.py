@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 import signal
 import sys
+import zlib
 
 import cv2
 import numpy as np
@@ -33,7 +34,9 @@ from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from training_code.neuralnetwork import DetailFusionNet, INPUT_KEYS, model_inputs
+from training_code.neuralnetwork import DetailFusionNet, ScaleFieldNet, model_inputs
+
+MODELS = {"detail": DetailFusionNet, "scalefield": ScaleFieldNet}
 
 
 def read_image(path):
@@ -66,14 +69,60 @@ def downsample_for_alignment(mono, lidar_shape):
     return np.where(support > 0.5, total / np.maximum(support, 1e-6), 0)
 
 
-class DepthFusionDataset(Dataset):
-    """Full camera frames from the videos assigned to one split. Depths are in meters."""
+def low_resolution(lidar, size):
+    """Simulate a coarse LiDAR: average valid depths into a (width, height) grid of zones,
+    then upsample back to the native LiDAR grid. Detail and edges inside a zone are lost."""
+    native = (lidar.shape[1], lidar.shape[0])
+    valid = (lidar > 0).astype(np.float32)
+    total = cv2.resize(lidar * valid, size, interpolation=cv2.INTER_AREA)
+    support = cv2.resize(valid, size, interpolation=cv2.INTER_AREA)
+    coarse = np.where(support > 0.5, total / np.maximum(support, 1e-6), 0).astype(np.float32)
+    return upsample(coarse, lidar.shape).astype(np.float32) if native != size else coarse
 
-    def __init__(self, split, augment=False, data=ROOT / "data", splits=ROOT / "splits"):
+
+def sparsify(lidar, points, rng):
+    """Keep `points` random valid measurements on the native LiDAR grid, zero elsewhere."""
+    v, u = np.nonzero(lidar > 0)
+    keep = rng.choice(len(u), size=min(points, len(u)), replace=False)
+    sparse = np.zeros_like(lidar)
+    sparse[v[keep], u[keep]] = lidar[v[keep], u[keep]]
+    return sparse
+
+
+def splat(lidar, shape):
+    """Place each native LiDAR measurement on its nearest camera-grid pixel.
+
+    Bilinear upsampling would erase isolated points, since no camera pixel has
+    four measured neighbors.
+    """
+    v, u = np.nonzero(lidar)
+    out = np.zeros(shape, np.float32)
+    y = np.minimum(((v + 0.5) * shape[0] / lidar.shape[0]).astype(int), shape[0] - 1)
+    x = np.minimum(((u + 0.5) * shape[1] / lidar.shape[1]).astype(int), shape[1] - 1)
+    out[y, x] = lidar[v, u]
+    return out
+
+
+class DepthFusionDataset(Dataset):
+    """Full camera frames from the videos assigned to one split. Depths are in meters.
+
+    By default the model sees the full ARKit LiDAR. Two options simulate a cheaper sensor:
+    lidar_size: (width, height) coarse grid, e.g. (32, 24). The LiDAR is averaged into
+        that many zones and bilinearly upsampled, so coverage stays complete but blurry.
+    lidar_points: keep only that many random single measurements. Points are redrawn
+        every time when augmenting, and fixed per frame otherwise.
+    """
+
+    def __init__(self, split, augment=False, data=ROOT / "data", splits=ROOT / "splits",
+                 lidar_points=None, lidar_size=None):
+        if lidar_points is not None and lidar_size is not None:
+            raise ValueError("Use lidar_points or lidar_size, not both")
         data = Path(data)
         videos = set((Path(splits) / f"{split}.txt").read_text().split())
         self.processed = data / "processed_data"
         self.augment = augment
+        self.lidar_points = lidar_points
+        self.lidar_size = tuple(lidar_size) if lidar_size is not None else None
         self.names = []
         for notes in sorted((self.processed / "annotations").glob("*")):
             images = self.processed / "images" / notes.name
@@ -91,10 +140,10 @@ class DepthFusionDataset(Dataset):
         name = self.names[index]
         images = self.processed / "images" / name
         notes = self.processed / "annotations" / name
-        return self.load_frame(images, notes, self.augment)
+        return self.load_frame(images, notes, self.augment, self.lidar_points, self.lidar_size)
 
     @staticmethod
-    def load_frame(images, notes, augment=False):
+    def load_frame(images, notes, augment=False, lidar_points=None, lidar_size=None):
         """Load one full camera frame and its native LiDAR alignment reference."""
         rgb = read_image(notes / "main.png")
         shape = rgb.shape[:2]
@@ -106,11 +155,22 @@ class DepthFusionDataset(Dataset):
             return depth
 
         lidar = load_meters(images / "lidar.png")
+        if lidar_size is not None:
+            lidar = low_resolution(lidar, tuple(lidar_size))
+        if lidar_points is not None:
+            # Seed by frame name so validation and test see the same points every run.
+            seed = None if augment else zlib.crc32(images.name.encode())
+            lidar = sparsify(lidar, lidar_points, np.random.default_rng(seed))
         mono = camera_depth(images / "depthanything_depth.png")
+        # Depth Anything degraded exactly like the LiDAR, so a local fit compares like with like.
+        mono_native = downsample_for_alignment(mono, lidar.shape).astype(np.float32)
+        if lidar_size is not None:
+            mono_native = low_resolution(mono_native, tuple(lidar_size))
         sample = {
             "rgb": rgb[..., ::-1].astype(np.float32) / 255,
-            "lidar": upsample(lidar, shape),
+            "lidar": upsample(lidar, shape) if lidar_points is None else splat(lidar, shape),
             "depth_anything": mono,
+            "depth_anything_coarse": upsample(mono_native, shape).astype(np.float32),
             "stereo": camera_depth(images / "stereo_depth.png"),
             "ground_truth": camera_depth(notes / "ground_truth.png"),
         }
@@ -186,7 +246,7 @@ def train_epoch(model, loader, device, optimizer, gradient_weight, detail_weight
         count = int(batch["gt_valid"].sum().item())
         if not count:
             continue
-        inputs, reference = model_inputs(batch, device)
+        inputs, reference = model_inputs(batch, device, model.input_keys)
         target = batch["ground_truth"].to(device, non_blocking=True)
         valid = batch["gt_valid"].to(device, non_blocking=True)
         optimizer.zero_grad(set_to_none=True)
@@ -219,7 +279,7 @@ def validate(model, loader, device):
     errors, boundary_errors, detail_errors, boundary_counts = [], [], [], []
     valid_pixels = 0
     for batch in loader:
-        inputs, reference = model_inputs(batch, device)
+        inputs, reference = model_inputs(batch, device, model.input_keys)
         target = batch["ground_truth"].to(device, non_blocking=True)
         valid = batch["gt_valid"].to(device, non_blocking=True)
         residual = model(inputs, reference) - target
@@ -285,6 +345,15 @@ def parse_args():
                         help="Weight on masked depth-gradient MAE (0 disables it)")
     parser.add_argument("--detail-weight", type=float, default=DETAIL_WEIGHT,
                         help="Weight on masked 9x9 local-detail MAE (default: %(default)s, 0 disables it)")
+    parser.add_argument("--model", choices=tuple(MODELS), default="detail",
+                        help="detail: DetailFusionNet. scalefield: ScaleFieldNet, which corrects a "
+                             "local Depth Anything alignment (default: %(default)s)")
+    parser.add_argument("--lidar-points", type=int,
+                        help="Keep only this many random LiDAR points per frame to simulate a sparse "
+                             "sensor (default: full LiDAR)")
+    parser.add_argument("--lidar-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"),
+                        help="Simulate a coarse LiDAR by averaging it into a WIDTH x HEIGHT grid "
+                             "and upsampling, e.g. --lidar-size 32 24 (default: full LiDAR)")
     parser.add_argument("--device", choices=("auto", "mps", "cuda", "cpu"), default=DEVICE,
                         help="auto selects MPS, then CUDA, then CPU.")
     parser.add_argument("--checkpoint", type=Path,
@@ -301,6 +370,15 @@ def parse_args():
         args.val_workers = min(VAL_WORKERS, args.num_workers)
     if args.val_workers < 0:
         parser.error("--val-workers must be nonnegative")
+    if args.model == "scalefield" and args.lidar_points is not None:
+        parser.error("--model scalefield needs dense LiDAR; use --lidar-size instead of --lidar-points")
+    if args.lidar_points is not None and args.lidar_size is not None:
+        parser.error("use --lidar-points or --lidar-size, not both")
+    if args.lidar_size is not None and (min(args.lidar_size) < 2 or args.lidar_size[0] > 256
+                                        or args.lidar_size[1] > 192):
+        parser.error("--lidar-size must be between 2x2 and the native 256x192")
+    if args.lidar_points is not None and args.lidar_points < 10:
+        parser.error("--lidar-points must be at least 10 (the per-frame alignment needs 10 points)")
     if args.epochs < 1 or args.batch_size < 1 or args.lr <= 0:
         parser.error("epochs, batch size, and learning rate must be positive")
     if args.checkpoint.name.casefold() in ("", "..", "params.yaml", "validation.csv", "loss_curve.png", "loss_curve.png.tmp"):
@@ -312,8 +390,9 @@ def parse_args():
 def main():
     args = parse_args()
     device = select_device(args.device)
-    train_data = DepthFusionDataset("train", augment=True)
-    val_data = DepthFusionDataset("val")
+    lidar = dict(lidar_points=args.lidar_points, lidar_size=args.lidar_size)
+    train_data = DepthFusionDataset("train", augment=True, **lidar)
+    val_data = DepthFusionDataset("val", **lidar)
     # A multi-frame batch is hundreds of MiB. Keep one queued batch per worker.
     train_prefetch = None
     if args.num_workers and args.batch_size > 1:
@@ -326,7 +405,7 @@ def main():
     val_loader = DataLoader(val_data, batch_size=1, num_workers=args.val_workers,
                             prefetch_factor=1 if args.val_workers else None, pin_memory=device.type == "cuda",
                             persistent_workers=args.val_workers > 0, worker_init_fn=init_loader_worker)
-    model = DetailFusionNet().to(device)
+    model = MODELS[args.model]().to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", factor=LR_FACTOR, patience=LR_PATIENCE, threshold=0.0)
@@ -351,8 +430,10 @@ def main():
         "gradient_weight": args.gradient_weight,
         "detail_weight": args.detail_weight,
         "selection_metric": "val_mae_m",
-        "input_keys": list(INPUT_KEYS),
+        "input_keys": list(model.input_keys),
         "native_resolution": True,
+        "lidar_points": args.lidar_points,
+        "lidar_size": args.lidar_size,
         "train_samples": len(train_data),
         "val_samples": len(val_data),
         "checkpoint": checkpoint.name,
@@ -384,9 +465,11 @@ def main():
                     pending = checkpoint.with_name(checkpoint.name + ".tmp")
                     torch.save({"model": type(model).__name__,
                                 "model_state_dict": model.state_dict(), "epoch": epoch,
-                                "native_resolution": True,
+                                "native_resolution": True, "lidar_points": args.lidar_points,
+                                "lidar_size": args.lidar_size,
                                 "val_mae_m": val_mae, "val_boundary_mae_m": edge_mae,
-                                "val_detail_mae_m": detail_mae, "input_keys": INPUT_KEYS}, pending)
+                                "val_detail_mae_m": detail_mae,
+                                "input_keys": tuple(model.input_keys)}, pending)
                     pending.replace(checkpoint)
                     progress.write(f"Saved {checkpoint}")
                 train_losses.append(train_mae)

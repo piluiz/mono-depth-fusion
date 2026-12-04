@@ -44,6 +44,20 @@ Training uses full camera frames, two at a time. The dataset in `training_code/t
 - `training_code/train.py` trains with masked MAE, gradient MAE, boundary MAE, local-detail MAE and source uncertainty. The local-detail term compares predicted and FARO depth variations within a 9×9 window. Its default weight is 10.0 and can be set with `--detail-weight`. It records overall, boundary and local-detail validation MAE in meters in `validation.csv`. The lowest overall validation MAE selects `best_unet.pt`.
 - `training_code/evaluate_on_test.py` evaluates that checkpoint after training or after Ctrl+C once a checkpoint exists. It writes test metrics, the comparison chart, ten example visualizations and full-resolution prediction PNGs under the run's `test_result/` folder.
 
+### Degraded LiDAR and ScaleFieldNet
+
+The full ARKit LiDAR is already accurate, so we also simulate a cheaper sensor:
+
+```bash
+python3 training_code/train.py --lidar-size 16 12                      # coarse 16x12 LiDAR, upsampled
+python3 training_code/train.py --lidar-points 576                      # 576 random single points
+python3 training_code/train.py --model scalefield --lidar-size 16 12   # ScaleFieldNet
+```
+
+- `--model scalefield` selects ScaleFieldNet (`training_code/neuralnetwork.py`). It fits a local scale and shift between Depth Anything and the LiDAR (both blurred the same way), then a U-Net at 1/4 resolution learns corrections to that scale and shift. The final depth is the corrected scale times the sharp, full-resolution Depth Anything plus the corrected shift, so the network starts at the local-alignment baseline and Depth Anything's edges pass through.
+- `evaluate_on_test.py` also scores two non-learned baselines: LiDAR with one global scale and offset fit on the training split (the ARKit LiDAR reads slightly short), and locally aligned Depth Anything. The chart's right panel compares ours with the strongest baselines and reports how often ours wins per frame.
+- `scripts/diagnose_edges.py` checks how much Depth Anything could help: an oracle that rescales it locally to the ground truth reaches about 0.5–0.8 cm.
+
 To evaluate an existing full-frame, aligned DetailFusionNet checkpoint directly:
 
 ```bash

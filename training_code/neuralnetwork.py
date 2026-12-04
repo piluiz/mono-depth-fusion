@@ -7,22 +7,24 @@ INPUT_KEYS = ("rgb", "depth_anything", "lidar", "stereo", "lidar_valid", "stereo
 
 
 def load_checkpoint(checkpoint, device):
-    """Load a full-frame, aligned DetailFusionNet for evaluation."""
+    """Load a full-frame DetailFusionNet or ScaleFieldNet checkpoint for evaluation."""
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    if (saved.get("model") != DetailFusionNet.__name__
+    models = {cls.__name__: cls for cls in (DetailFusionNet, ScaleFieldNet)}
+    if (saved.get("model") not in models
             or not saved.get("native_resolution")
             or saved.get("crop_size") is not None
             or saved.get("model_kwargs", {}).get("fusion_inputs", "aligned") != "aligned"):
-        raise ValueError(f"{checkpoint} is not a full-frame, aligned DetailFusionNet checkpoint.")
-    model = DetailFusionNet()
+        raise ValueError(f"{checkpoint} is not a full-frame DetailFusionNet or ScaleFieldNet checkpoint.")
+    cls = models[saved["model"]]
+    model = cls(**saved.get("model_kwargs", {})) if cls is ScaleFieldNet else cls()
     model.load_state_dict(saved["model_state_dict"])
     return model.to(device).eval(), saved
 
 
-def model_inputs(batch, device):
+def model_inputs(batch, device, keys=INPUT_KEYS):
     """Pack the camera-grid inputs and the native LiDAR alignment reference."""
     async_copy = torch.device(device).type == "cuda"
-    inputs = torch.cat([batch[key].to(device, non_blocking=async_copy) for key in INPUT_KEYS], dim=1)
+    inputs = torch.cat([batch[key].to(device, non_blocking=async_copy) for key in keys], dim=1)
     reference = batch["alignment_reference"].to(device, non_blocking=async_copy)
     return inputs, reference
 
@@ -109,6 +111,8 @@ class FusionLevel(nn.Module):
 class DetailFusionNet(nn.Module):
     """Predict metric depth at 1/16 scale, then fuse detail bands at 1/4 and full scale."""
 
+    input_keys = INPUT_KEYS
+
     def __init__(self):
         super().__init__()
         self.coarse = FusionLevel(32, [.04, .20, .35])
@@ -169,4 +173,130 @@ class DetailFusionNet(nn.Module):
         prediction = estimate.clamp_min(0)
         if supervision is not None:
             return prediction, torch.stack(uncertainty_losses).mean()
+        return prediction
+
+
+# ---------------------------------------------------------------------------
+# Local alignment and ScaleFieldNet
+#
+# Diagnostics showed Depth Anything's shape is accurate and its error is mostly a
+# scale that drifts across the image. These predict where and how to rescale it.
+
+SCALE_FIELD_KEYS = ("rgb", "depth_anything", "depth_anything_coarse", "lidar", "lidar_valid",
+                    "stereo", "stereo_valid")
+
+
+def box_mean(values, radius):
+    """Mean over a (2r+1)^2 window with reflected borders, as two separable passes."""
+    k = 2 * radius + 1
+    values = F.pad(values, (radius, radius, radius, radius), mode="reflect")
+    values = F.avg_pool2d(values, (1, k), stride=1)
+    return F.avg_pool2d(values, (k, 1), stride=1)
+
+
+def local_alignment(mono_coarse, lidar, lidar_valid, radius):
+    """Per-pixel scale a and shift b with lidar ~= a * mono_coarse + b in each window.
+
+    mono_coarse is Depth Anything degraded exactly like the LiDAR, so both sides of the
+    fit are equally blurry. Apply the result to the sharp Depth Anything.
+    """
+    w = lidar_valid.float()
+    support = box_mean(w, radius)
+    n = support.clamp_min(1e-6)
+    mx = box_mean(w * mono_coarse, radius) / n
+    my = box_mean(w * lidar, radius) / n
+    var = box_mean(w * mono_coarse.square(), radius) / n - mx.square()
+    cov = box_mean(w * mono_coarse * lidar, radius) / n - mx * my
+    a = (cov / (var.clamp_min(0) + 1e-4)).clamp(0, 3)  # 1e-4 m^2 = (1 cm)^2 regularizer
+    b = my - a * mx
+    supported = support > 0.01
+    a = torch.where(supported, a, torch.ones_like(a))
+    b = torch.where(supported, b, torch.zeros_like(b))
+    # Smooth the coefficients, as in a guided filter, so they vary gently.
+    return box_mean(a, radius), box_mean(b, radius)
+
+
+def downscale_inputs(x, factor):
+    """Split ScaleFieldNet inputs and average them to 1/factor resolution."""
+    rgb, mono, mono_coarse, lidar, lidar_valid, stereo, stereo_valid = x.split((3, 1, 1, 1, 1, 1, 1), 1)
+
+    def masked(depth, valid):
+        support = pooled(valid, factor)
+        return pooled(depth * valid, factor) / support.clamp_min(1e-8), (support > 0.5).float()
+
+    lidar_s, lidar_valid_s = masked(lidar, lidar_valid)
+    stereo_s, stereo_valid_s = masked(stereo, stereo_valid)
+    return (pooled(rgb, factor), pooled(mono, factor), pooled(mono_coarse, factor),
+            lidar_s, lidar_valid_s, stereo_s, stereo_valid_s)
+
+
+def local_aligned_depth(x, factor=4, radius=15):
+    """The non-learned baseline: sharp Depth Anything rescaled by the local alignment."""
+    mono = x[:, 3:4]
+    _, _, mono_coarse_s, lidar_s, lidar_valid_s, _, _ = downscale_inputs(x, factor)
+    a, b = local_alignment(mono_coarse_s, lidar_s, lidar_valid_s, radius)
+    size = mono.shape[-2:]
+    return (expand(a, size) * mono + expand(b, size)).clamp_min(0)
+
+
+def unet_block(inputs, outputs):
+    return nn.Sequential(
+        nn.Conv2d(inputs, outputs, 3, padding=1, bias=False), nn.GroupNorm(8, outputs), nn.SiLU(),
+        nn.Conv2d(outputs, outputs, 3, padding=1, bias=False), nn.GroupNorm(8, outputs), nn.SiLU())
+
+
+class ScaleFieldNet(nn.Module):
+    """Predict smooth corrections to a local Depth Anything alignment.
+
+    1. Fit a local scale a and shift b of blurred Depth Anything to the LiDAR (no learning).
+    2. A U-Net at 1/factor resolution predicts corrections log(da) and db, starting at zero.
+    3. Depth = (a*da) * DepthAnything + (b + db), with the fields upsampled and applied to the
+       sharp, full-resolution Depth Anything, so its edges pass through unchanged.
+    """
+
+    input_keys = SCALE_FIELD_KEYS
+
+    def __init__(self, widths=(32, 64, 128, 256), factor=4, radius=15):
+        super().__init__()
+        self.factor, self.radius = factor, radius
+        # RGB(3), base depth, unexplained LiDAR, LiDAR valid, stereo minus base, stereo valid,
+        # and Depth Anything normalized by its frame mean.
+        channels = 9
+        self.encoders = nn.ModuleList()
+        for width in widths:
+            self.encoders.append(unet_block(channels, width))
+            channels = width
+        self.decoders = nn.ModuleList(
+            unet_block(widths[i + 1] + widths[i], widths[i]) for i in reversed(range(len(widths) - 1)))
+        self.head = nn.Conv2d(widths[0], 2, 1)
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+
+    def forward(self, x, alignment_reference=None, supervision=None):
+        mono = x[:, 3:4]
+        rgb_s, mono_s, mono_coarse_s, lidar_s, lidar_valid_s, stereo_s, stereo_valid_s = \
+            downscale_inputs(x, self.factor)
+        a, b = local_alignment(mono_coarse_s, lidar_s, lidar_valid_s, self.radius)
+        base_s = a * mono_s + b
+        # Give the network errors relative to the baseline rather than absolute depth.
+        unexplained = (lidar_s - (a * mono_coarse_s + b)) * lidar_valid_s
+        stereo_gap = ((stereo_s - base_s) * stereo_valid_s).clamp(-1, 1)
+        relative = mono_s / mono_s.mean((-2, -1), keepdim=True).clamp_min(1e-3)
+        features = torch.cat((rgb_s, base_s, unexplained, lidar_valid_s, stereo_gap,
+                              stereo_valid_s, relative), 1)
+
+        skips = []
+        for i, encoder in enumerate(self.encoders):
+            features = encoder(features if i == 0 else F.max_pool2d(features, 2, ceil_mode=True))
+            skips.append(features)
+        for decoder, skip in zip(self.decoders, reversed(skips[:-1])):
+            features = decoder(torch.cat((expand(features, skip.shape[-2:]), skip), 1))
+        log_scale, shift = self.head(features).split(1, 1)
+
+        size = mono.shape[-2:]
+        scale_field = expand(a * log_scale.clamp(-1, 1).exp(), size)
+        shift_field = expand(b + shift, size)
+        prediction = (scale_field * mono + shift_field).clamp_min(0)
+        if supervision is not None:
+            return prediction, prediction.new_zeros(())
         return prediction

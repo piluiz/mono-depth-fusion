@@ -76,12 +76,16 @@ def load_fusion(checkpoint):
     from training_code.train import DepthFusionDataset, select_device
 
     device = select_device("auto")
-    model, _ = load_checkpoint(checkpoint, device)
+    model, saved = load_checkpoint(checkpoint, device)
+    if saved.get("lidar_points") is not None or saved.get("lidar_size") is not None:
+        # This script's baselines use the full LiDAR, so the comparison would be unfair.
+        raise SystemExit(f"{checkpoint} was trained with degraded LiDAR. "
+                         "Evaluate it with training_code/evaluate_on_test.py instead.")
 
     @torch.inference_mode()
     def predict(images, annotations):
         batch = default_collate([DepthFusionDataset.load_frame(images, annotations)])
-        inputs, reference = model_inputs(batch, device)
+        inputs, reference = model_inputs(batch, device, model.input_keys)
         return model(inputs, reference)[0, 0].cpu().numpy()
     return predict
 
